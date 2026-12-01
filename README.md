@@ -83,6 +83,7 @@ Environment variables:
 |---|---|
 | `VPNWEB_DATA_DIR` | Where `config.json`, `profiles.json`, tokens, YubiKey registry and `generated_certs/` live |
 | `VPNWEB_TRUSTED_PROXIES` | Comma-separated reverse-proxy IPs whose `CF-Connecting-IP` / `X-Forwarded-For` header is trusted as the client IP (used for login rate limiting) |
+| `VPNWEB_ADMIN_ALLOW` | Comma-separated IPs/CIDRs allowed to reach the admin UI and API (empty = no restriction). Registration (`/register`, `/api/register/*`) and `/static/` stay public. Blocked visitors see their own IP |
 | `RCLONE_CONFIG` | rclone config used for the YubiKey-registry backup |
 
 Only the reverse proxy should be able to reach port 8080 — firewall it so LAN

@@ -7,6 +7,7 @@ import tempfile
 import csv as _csv
 import io
 import re
+import ipaddress
 import time
 import pathlib as _pl
 from contextvars import ContextVar
@@ -212,6 +213,56 @@ async def inject_rpc_target(request: Request, call_next):
             _rpc_host.set(d.get("host", SOFTETHER_HOST))
             _rpc_port.set(d.get("port", SOFTETHER_PORT))
     return await call_next(request)
+
+
+# --- Middleware: admin UI only from allowed networks ---
+# VPNWEB_ADMIN_ALLOW = comma-separated IPs/CIDRs allowed to reach the admin UI
+# and API. Empty = no restriction. Registration and static files stay public
+# so invite links work from anywhere.
+
+def _parse_networks(spec: str) -> list:
+    nets = []
+    for part in spec.split(","):
+        part = part.strip()
+        if part:
+            nets.append(ipaddress.ip_network(part, strict=False))
+    return nets
+
+ADMIN_ALLOW = _parse_networks(os.environ.get("VPNWEB_ADMIN_ALLOW", ""))
+
+def _is_public_path(path: str) -> bool:
+    return path == "/register" or path.startswith("/api/register/") or path.startswith("/static/")
+
+def _admin_allowed(ip: str) -> bool:
+    if not ADMIN_ALLOW:
+        return True
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(addr in n for n in ADMIN_ALLOW)
+
+@app.middleware("http")
+async def restrict_admin(request: Request, call_next):
+    if _is_public_path(request.url.path):
+        return await call_next(request)
+    ip = _client_ip(request)
+    if _admin_allowed(ip):
+        return await call_next(request)
+    print(f"admin access blocked from {ip}: {request.method} {request.url.path}", flush=True)
+    if request.url.path.startswith("/api/"):
+        return JSONResponse({"detail": f"Admin access is not allowed from {ip}"}, status_code=403)
+    ip_html = ip.replace("&", "&amp;").replace("<", "&lt;")
+    return HTMLResponse(
+        "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+        "<title>Access restricted</title>"
+        "<body style='font-family:system-ui,sans-serif;max-width:34rem;margin:15vh auto;padding:0 16px;line-height:1.5'>"
+        "<h1 style='font-size:1.3rem'>Admin access is restricted</h1>"
+        f"<p>This address can only be opened from approved networks. Your IP is <code>{ip_html}</code>.</p>"
+        "<p>Connect through the office network or VPN, or ask the administrator to add this IP "
+        "to <code>VPNWEB_ADMIN_ALLOW</code>.</p></body>",
+        status_code=403,
+    )
 
 
 # ── JSON-RPC via httpx (direct TCP, no subprocess) ───────────────────────────

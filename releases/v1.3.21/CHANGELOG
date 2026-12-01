@@ -1,0 +1,18 @@
+v1.3.21 (2026-12-01)
+--------------------
+New: restrict the admin UI/API to approved networks (VPNWEB_ADMIN_ALLOW).
+
+The whole admin UI was reachable from the internet through Cloudflare,
+protected only by the SoftEther admin password. Cloudflare Access would be
+the nicer fix but needs a card on file even on the free Zero Trust plan, so
+the restriction lives in the app instead:
+
+- VPNWEB_ADMIN_ALLOW: comma-separated IPs/CIDRs. Empty = no restriction
+  (previous behaviour).
+- Always public: /register, /api/register/*, /static/* — invite links keep
+  working from anywhere.
+- Client IP comes from _client_ip() (CF-Connecting-IP / X-Forwarded-For when
+  the peer is a trusted proxy), so this relies on VPNWEB_TRUSTED_PROXIES
+  being set correctly behind a proxy.
+- Blocked: /api/* -> 403 JSON; pages -> 403 page that shows the visitor's
+  IP so it can be added. Each block is logged ("admin access blocked from").

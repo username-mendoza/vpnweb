@@ -17,6 +17,9 @@ Environment=RCLONE_CONFIG=/var/lib/vpnweb/rclone.conf
 # Behind a reverse proxy: its IP, so the real client IP (CF-Connecting-IP /
 # X-Forwarded-For) is used for login rate limiting. Leave empty if not proxied.
 Environment=VPNWEB_TRUSTED_PROXIES=
+# Comma-separated IPs/CIDRs allowed to open the admin UI/API (empty = anyone).
+# Registration links (/register, /api/register/*) and /static stay public.
+Environment=VPNWEB_ADMIN_ALLOW=
 Environment=PYTHONDONTWRITEBYTECODE=1
 
 ExecStart=/usr/bin/python3 -m uvicorn main:app --host 0.0.0.0 --port 8080
