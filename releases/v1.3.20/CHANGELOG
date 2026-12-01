@@ -1,0 +1,55 @@
+v1.3.20 (2026-12-01)
+--------------------
+Security/reliability pass from a full code review.
+
+Registration flow (public, token-gated endpoints):
+- One shared token check (_token_rec) instead of ~7 copy-pasted variants.
+  Fixes: /activate accepted revoked (superseded) links and could overwrite a
+  user's current certificate; /p12-raw served the private key after the token
+  was used (until expiry); /puk and /complete accepted used tokens, so
+  /complete could be replayed (duplicate PIN emails, bogus registry entries);
+  /installer ignored expiry.
+- Fix: .ovpn import after YubiKey setup always failed — /complete removed
+  admin_password from the token, then /ovpn/connect read rec["admin_password"]
+  (KeyError -> 500). Also hit the manual "Download .ovpn" button on the done
+  screen. CA cert + OpenVPN port are now captured at activation instead.
+- Admin password is dropped from the token as soon as the cert is generated,
+  and scrubbed from revoked/used/expired tokens; tokens expired >30 days are
+  deleted (startup + on each invite).
+- Registration .p12 is deleted once downloaded or written to the YubiKey;
+  all .p12 files are written 0600 (were 0644).
+- YubiKey serial validated (digits only) — it is written into the .ovpn.
+- New setting: Settings -> User Registration -> VPN hostname, used for the
+  `remote` line of registration .ovpn files. Without it the public page fell
+  back to the browser's Host header, i.e. the Cloudflare-proxied web name.
+- Auto-backup failures after registration are recorded in the backup status
+  instead of being swallowed.
+
+Admin UI (static/index.html):
+- Inline onclick handlers interpolated names as '...' after esc(); the
+  browser decodes &#39; before running the handler, so names with an
+  apostrophe (O'Brien) broke Edit/Delete and could inject script. New
+  jsArg() helper (HTML-escaped JSON string literal) used for all of them.
+- Cascade link buttons used raw JSON.stringify inside a double-quoted
+  attribute — the quotes ended the attribute, so the buttons were broken.
+- L3 switch / bridge / MAC / IP table cells are now escaped.
+- GET /api/profiles returns only names when not logged in (was leaking
+  server addresses to anyone).
+
+Server:
+- JSON data files are written atomically (temp + fsync + rename); a corrupt
+  file now raises an error instead of silently loading {} (the next save
+  would have wiped tokens/registry/config).
+- Login rate limit uses the real client IP (CF-Connecting-IP /
+  X-Forwarded-For) when the peer is in VPNWEB_TRUSTED_PROXIES — behind
+  HAProxy every request had the proxy's IP, so 10 bad logins from anyone
+  locked out everyone. Stale rate-limit entries and expired sessions are
+  now swept.
+- Admin .ovpn endpoint rejects a pkcs11_id containing quotes/newlines.
+- VPNWEB_DATA_DIR: writable state can live outside the code directory.
+- vpnweb.service: runs as unprivileged user, StateDirectory, sandboxing.
+
+Deployment on this host (not in git): service now runs as user vpnweb with
+the checkout bind-mounted read-only at /opt/vpnweb, data in /var/lib/vpnweb,
+and an nftables table (inet vpnweb) allowing port 8080 only from HAProxy
+(192.168.55.5) and localhost.

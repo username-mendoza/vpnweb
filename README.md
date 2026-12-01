@@ -68,12 +68,25 @@ useradd -r -s /sbin/nologin vpnweb
 
 # Install the service file
 cp vpnweb.service /etc/systemd/system/
-# Edit WorkingDirectory and User in the service file if needed
+# Edit WorkingDirectory, VPNWEB_TRUSTED_PROXIES etc. in the service file if needed
 systemctl daemon-reload
 systemctl enable --now vpnweb
 ```
 
-The service file is included in the repo as `vpnweb.service`.
+The service file is included in the repo as `vpnweb.service`. It runs as an
+unprivileged user and keeps all writable state in `VPNWEB_DATA_DIR`
+(`/var/lib/vpnweb`); without that variable, data files live next to `main.py`.
+
+Environment variables:
+
+| Variable | Purpose |
+|---|---|
+| `VPNWEB_DATA_DIR` | Where `config.json`, `profiles.json`, tokens, YubiKey registry and `generated_certs/` live |
+| `VPNWEB_TRUSTED_PROXIES` | Comma-separated reverse-proxy IPs whose `CF-Connecting-IP` / `X-Forwarded-For` header is trusted as the client IP (used for login rate limiting) |
+| `RCLONE_CONFIG` | rclone config used for the YubiKey-registry backup |
+
+Only the reverse proxy should be able to reach port 8080 — firewall it so LAN
+clients can't bypass TLS.
 
 ### 4. Open the UI
 
@@ -132,6 +145,8 @@ background service between registrations.
 - Requires server-admin credentials to log in (hub-admin not supported)
 - Sessions are in-memory — server restart requires re-login
 - HTTPS is not handled by this app — put it behind a reverse proxy (nginx, Caddy) if exposing beyond localhost
-- Admin login is rate-limited (10 attempts/IP/minute); session cookies are set `secure=True`
+- Admin login is rate-limited (10 attempts/IP/minute, real client IP when behind a trusted proxy); session cookies are set `secure=True`
 - `/api/debug/*` endpoints are restricted to localhost regardless of auth
-- Registration tokens, generated certs, YubiKey PUK records, and admin credentials live in `registration_tokens.json`, `certs/`, `yubikey_registry.json`, and `config.json` — none of these are tracked in git (see `.gitignore`); back them up separately
+- Registration tokens, generated certs, YubiKey PUK records, and admin credentials live in `registration_tokens.json`, `generated_certs/`, `yubikey_registry.json`, and `config.json` (in `VPNWEB_DATA_DIR`) — none of these are tracked in git (see `.gitignore`); back them up separately
+- Registration tokens hold the admin password only until the certificate is generated; expired tokens are deleted after 30 days. A registration `.p12` is deleted from the server once it has been downloaded or written to the YubiKey
+- Set **Settings → User Registration → VPN hostname** if the web UI is behind a proxy/CDN — otherwise registration `.ovpn` files point at the web hostname

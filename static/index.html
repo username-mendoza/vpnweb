@@ -708,6 +708,7 @@
           <p style="font-size:.82rem;color:#666;margin:-.25rem 0 .85rem">Settings for the self-registration link sent to new users.</p>
           <div class="form-row"><label>Token Expiry (hours)</label><input type="number" id="reg-expiry" value="72" min="1" max="8760"></div>
           <div class="form-row"><label>Base URL <span style="color:#555;font-weight:400">for email links — auto-detected if blank</span></label><input type="text" id="reg-baseurl" placeholder="http://vpn.example.com:8080"></div>
+          <div class="form-row"><label>VPN hostname <span style="color:#555;font-weight:400">public address in registration .ovpn files (not a Cloudflare-proxied name)</span></label><input type="text" id="reg-vpnhost" placeholder="vpn.example.com"></div>
           <button class="btn btn-primary btn-sm" onclick="saveRegConfig()">Save</button>
           <div class="error-msg" id="reg-err"></div>
         </div>
@@ -1391,7 +1392,7 @@ async function loadProfilesIntoUI() {
   _profiles = await fetch('/api/profiles', {credentials: 'include'}).then(r => r.json()).catch(() => []);
   const sel = document.getElementById('login-profile');
   const prev = sel.value;
-  sel.innerHTML = _profiles.map(p => `<option value="${p.id}">${p.name} — ${p.host}:${p.port}</option>`).join('');
+  sel.innerHTML = _profiles.map(p => `<option value="${esc(p.id)}">${esc(p.name)}${p.host ? ` — ${esc(p.host)}:${esc(p.port)}` : ''}</option>`).join('');
   if (prev && _profiles.find(p => p.id === prev)) sel.value = prev;
   renderProfilesList();
 }
@@ -1403,12 +1404,12 @@ function renderProfilesList() {
   el.innerHTML = _profiles.map(p => `
     <div style="display:flex;align-items:center;gap:.5rem;padding:.5rem 0;border-bottom:1px solid #2a2d3e">
       <div style="flex:1">
-        <div style="font-weight:600;font-size:.88rem">${p.name}</div>
-        <div style="font-size:.78rem;color:#888;font-family:monospace">${p.host}:${p.port}</div>
-        ${p.host2 ? `<div style="font-size:.75rem;color:#666;font-family:monospace">↳ ${p.host2}:${p.port2||5555}</div>` : ''}
+        <div style="font-weight:600;font-size:.88rem">${esc(p.name)}</div>
+        ${p.host ? `<div style="font-size:.78rem;color:#888;font-family:monospace">${esc(p.host)}:${esc(p.port)}</div>` : ''}
+        ${p.host2 ? `<div style="font-size:.75rem;color:#666;font-family:monospace">↳ ${esc(p.host2)}:${esc(p.port2||5555)}</div>` : ''}
       </div>
-      <button class="btn btn-ghost btn-sm" onclick="editProfile('${p.id}')">Edit</button>
-      <button class="btn btn-danger btn-sm" onclick="deleteProfile('${p.id}')">Delete</button>
+      <button class="btn btn-ghost btn-sm" onclick="editProfile(${jsArg(p.id)})">Edit</button>
+      <button class="btn btn-danger btn-sm" onclick="deleteProfile(${jsArg(p.id)})">Delete</button>
     </div>`).join('');
 }
 
@@ -1421,8 +1422,8 @@ function showProfileForm(id) {
     const p = _profiles.find(x => x.id === id);
     title.textContent = 'Edit Profile';
     document.getElementById('pf-name').value = p.name;
-    document.getElementById('pf-host').value = p.host;
-    document.getElementById('pf-port').value = p.port;
+    document.getElementById('pf-host').value = p.host || '';
+    document.getElementById('pf-port').value = p.port || 5555;
     document.getElementById('pf-host2').value = p.host2 || '';
     document.getElementById('pf-port2').value = p.port2 || 5555;
   } else {
@@ -1494,6 +1495,7 @@ function showLogin() {
 function showMain() {
   document.getElementById('login-screen').style.display = 'none';
   document.getElementById('main-screen').style.display = 'flex';
+  loadProfilesIntoUI();  // full profile details (hosts) are only returned once logged in
   loadAllData();
 }
 
@@ -1519,7 +1521,7 @@ async function loadAllData() {
     if (info) document.getElementById('server-hostname').textContent = info.ServerHostName_str || '';
     const hubs = bulk?.hubs || [];
     document.getElementById('hub-nav-list').innerHTML = hubs.map(h =>
-      `<div class="nav-item hub-nav" onclick="openHub('${esc(h.HubName_str)}', this)">${esc(h.HubName_str)}</div>`
+      `<div class="nav-item hub-nav" onclick="openHub(${jsArg(h.HubName_str)}, this)">${esc(h.HubName_str)}</div>`
     ).join('');
     if (hubs.length) {
       showLoadingOverlay(`Loading ${hubs.length} hub(s)…`);
@@ -1668,7 +1670,7 @@ async function loadHubNav() {
   const hubs = await api('GET', '/api/hubs');
   if (!hubs) return;
   document.getElementById('hub-nav-list').innerHTML = hubs.map(h =>
-    `<div class="nav-item hub-nav" onclick="openHub('${esc(h.HubName_str)}', this)">${esc(h.HubName_str)}</div>`
+    `<div class="nav-item hub-nav" onclick="openHub(${jsArg(h.HubName_str)}, this)">${esc(h.HubName_str)}</div>`
   ).join('');
   return hubs;
 }
@@ -1767,8 +1769,8 @@ async function loadUsers() {
     <td>${fmtDate(u.LastLoginTime_dt)}</td>
     <td>${fmt(u.NumLogin_u32)}</td>
     <td style="display:flex;gap:.35rem">
-      <button class="btn btn-ghost btn-sm" onclick="openEditUser('${esc(u.Name_str)}')">Edit</button>
-      <button class="btn btn-danger btn-sm" onclick="deleteUser('${esc(u.Name_str)}')">Delete</button>
+      <button class="btn btn-ghost btn-sm" onclick="openEditUser(${jsArg(u.Name_str)})">Edit</button>
+      <button class="btn btn-danger btn-sm" onclick="deleteUser(${jsArg(u.Name_str)})">Delete</button>
     </td>
   </tr>`;
   }).join('');
@@ -2139,6 +2141,7 @@ async function loadSmtp() {
     document.getElementById('smtp-security').value = sec;
     document.getElementById('reg-expiry').value  = reg.token_expiry_hours || 72;
     document.getElementById('reg-baseurl').value = reg.base_url || '';
+    document.getElementById('reg-vpnhost').value = reg.vpn_host || '';
   } catch(e) {}
 }
 
@@ -2186,6 +2189,7 @@ async function saveRegConfig() {
     await api('PUT', '/api/config/registration', {
       token_expiry_hours: parseInt(document.getElementById('reg-expiry').value) || 72,
       base_url: document.getElementById('reg-baseurl').value.trim(),
+      vpn_host: document.getElementById('reg-vpnhost').value.trim(),
     });
     document.getElementById('reg-err').style.color = '#4caf7e';
     document.getElementById('reg-err').textContent = 'Saved.';
@@ -2282,8 +2286,12 @@ function fmtTs(iso) {
 }
 
 function esc(s) {
-  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
+// Value as a JS string literal for an inline onclick="f(${jsArg(x)})" attribute.
+// esc() alone is not enough there: the browser decodes &#39; back to ' before
+// running the handler, so a name like O'Brien would break out of '...'.
+function jsArg(s) { return esc(JSON.stringify(String(s ?? ''))); }
 
 // ---- rclone backup ----
 async function loadBackup() {
@@ -2454,8 +2462,8 @@ async function loadGroups() {
     <td>${esc(g.Realname_utf || '–')}</td>
     <td style="color:#666">${esc(g.Note_utf || '–')}</td>
     <td style="display:flex;gap:.35rem">
-      <button class="btn btn-ghost btn-sm" onclick="openEditGroup('${esc(g.Name_str)}','${esc(g.Realname_utf||'')}','${esc(g.Note_utf||'')}')">Edit</button>
-      <button class="btn btn-danger btn-sm" onclick="deleteGroup('${esc(g.Name_str)}')">Delete</button>
+      <button class="btn btn-ghost btn-sm" onclick="openEditGroup(${jsArg(g.Name_str)},${jsArg(g.Realname_utf||'')},${jsArg(g.Note_utf||'')})">Edit</button>
+      <button class="btn btn-danger btn-sm" onclick="deleteGroup(${jsArg(g.Name_str)})">Delete</button>
     </td>
   </tr>`).join('');
 }
@@ -2529,7 +2537,7 @@ async function loadSessions() {
                    : s.Layer3Mode_bool   ? ' <span class="badge" style="background:#555">L3</span>' : '';
     const dormant = s.IsDormant_bool ? ' <span class="badge" style="background:#665500">Dormant</span>' : '';
     const nameEsc = esc(s.Name_str);
-    return `<tr style="cursor:pointer" onclick="openSessionModal('${nameEsc}')">
+    return `<tr style="cursor:pointer" onclick="openSessionModal(${jsArg(s.Name_str)})">
     <td class="mono" style="white-space:nowrap">${nameEsc}${typeIcon}${dormant}</td>
     <td>${esc(s.Username_str || '–')}</td>
     <td class="mono">${esc(resolveIp(s))}</td>
@@ -2539,7 +2547,7 @@ async function loadSessions() {
     <td style="text-align:right">${fmt(s.PacketNum_u64)}</td>
     <td style="white-space:nowrap">${fmtDate(s.CreatedTime_dt)}</td>
     <td style="white-space:nowrap">${fmtDate(s.LastCommTime_dt)}</td>
-    <td onclick="event.stopPropagation()"><button class="btn btn-danger btn-sm" onclick="disconnectSession('${nameEsc}')">Disconnect</button></td>
+    <td onclick="event.stopPropagation()"><button class="btn btn-danger btn-sm" onclick="disconnectSession(${jsArg(s.Name_str)})">Disconnect</button></td>
   </tr>`;
   }).join('');
 }
@@ -2641,7 +2649,7 @@ async function loadMacTable() {
   if (!data.length) { tb.innerHTML = `<tr><td colspan="5" class="empty">No MAC entries</td></tr>`; return; }
   tb.innerHTML = data.map(m => `<tr>
     <td class="mono">${b64toMac(m.MacAddress_bin)}</td>
-    <td class="mono">${m.SessionName_str}</td>
+    <td class="mono">${esc(m.SessionName_str)}</td>
     <td>${m.VlanId_u32 || '–'}</td>
     <td>${fmtDate(m.CreatedTime_dt)}</td>
     <td>${fmtDate(m.UpdatedTime_dt)}</td>
@@ -2656,8 +2664,8 @@ async function loadIpTable() {
   const tb = document.getElementById('ip-table');
   if (!data.length) { tb.innerHTML = `<tr><td colspan="5" class="empty">No IP entries</td></tr>`; return; }
   tb.innerHTML = data.map(i => `<tr>
-    <td class="mono">${i.IpAddress_ip || i.Ip_ip}</td>
-    <td class="mono">${i.SessionName_str}</td>
+    <td class="mono">${esc(i.IpAddress_ip || i.Ip_ip)}</td>
+    <td class="mono">${esc(i.SessionName_str)}</td>
     <td>${i.DhcpAllocated_bool ? '<span class="badge badge-green">DHCP</span>' : '–'}</td>
     <td>${fmtDate(i.CreatedTime_dt)}</td>
     <td>${fmtDate(i.UpdatedTime_dt)}</td>
@@ -2683,8 +2691,8 @@ async function loadLinks() {
         : '<span class="badge badge-red">Offline</span>';
     const aname = esc(l.AccountName_utf);
     const toggleBtn = online
-      ? `<button class="btn btn-warning btn-sm" onclick="setLinkOffline(${JSON.stringify(l.AccountName_utf)})">Set Offline</button>`
-      : `<button class="btn btn-primary btn-sm"  onclick="setLinkOnline(${JSON.stringify(l.AccountName_utf)})">Set Online</button>`;
+      ? `<button class="btn btn-warning btn-sm" onclick="setLinkOffline(${jsArg(l.AccountName_utf)})">Set Offline</button>`
+      : `<button class="btn btn-primary btn-sm"  onclick="setLinkOnline(${jsArg(l.AccountName_utf)})">Set Online</button>`;
     return `<tr>
       <td><strong>${aname}</strong></td>
       <td class="mono">${esc(l.Hostname_str)}</td>
@@ -2695,8 +2703,8 @@ async function loadLinks() {
       <td>${fmtDate(l.ConnectedTime_dt)}</td>
       <td style="display:flex;gap:.35rem;flex-wrap:wrap">
         ${toggleBtn}
-        <button class="btn btn-ghost btn-sm" onclick="openEditLinkModal(${JSON.stringify(l.AccountName_utf)})">Edit</button>
-        <button class="btn btn-danger btn-sm" onclick="deleteLink(${JSON.stringify(l.AccountName_utf)})">Delete</button>
+        <button class="btn btn-ghost btn-sm" onclick="openEditLinkModal(${jsArg(l.AccountName_utf)})">Edit</button>
+        <button class="btn btn-danger btn-sm" onclick="deleteLink(${jsArg(l.AccountName_utf)})">Delete</button>
       </td>
     </tr>`;
   }).join('');
@@ -3147,18 +3155,18 @@ async function loadL3List() {
         ? '<span class="badge badge-yellow">Starting…</span>'
         : '<span class="badge badge-red">Stopped</span>';
     const toggleBtn = (active || online)
-      ? `<button class="btn btn-warning btn-sm" onclick="stopL3('${sw.Name_str}')">Stop</button>`
-      : `<button class="btn btn-primary btn-sm"  onclick="startL3('${sw.Name_str}')">Start</button>`;
+      ? `<button class="btn btn-warning btn-sm" onclick="stopL3(${jsArg(sw.Name_str)})">Stop</button>`
+      : `<button class="btn btn-primary btn-sm"  onclick="startL3(${jsArg(sw.Name_str)})">Start</button>`;
     const selectedStyle = currentL3 === sw.Name_str ? 'background:#1e2540' : '';
-    return `<tr style="cursor:pointer;${selectedStyle}" onclick="selectL3('${sw.Name_str}')">
-      <td><strong>${sw.Name_str}</strong></td>
+    return `<tr style="cursor:pointer;${selectedStyle}" onclick="selectL3(${jsArg(sw.Name_str)})">
+      <td><strong>${esc(sw.Name_str)}</strong></td>
       <td>${statusBadge}</td>
       <td>${fmt(sw.NumInterfaces_u32)}</td>
       <td>${fmt(sw.NumTables_u32)}</td>
       <td style="display:flex;gap:.35rem">
         ${toggleBtn}
-        <button class="btn btn-ghost btn-sm" onclick="event.stopPropagation();selectL3('${sw.Name_str}')">Configure</button>
-        <button class="btn btn-danger btn-sm" onclick="event.stopPropagation();deleteL3('${sw.Name_str}')">Delete</button>
+        <button class="btn btn-ghost btn-sm" onclick="event.stopPropagation();selectL3(${jsArg(sw.Name_str)})">Configure</button>
+        <button class="btn btn-danger btn-sm" onclick="event.stopPropagation();deleteL3(${jsArg(sw.Name_str)})">Delete</button>
       </td>
     </tr>`;
   }).join('');
@@ -3225,10 +3233,10 @@ async function loadL3Interfaces() {
   if (!data) return;
   if (!data.length) { tb.innerHTML = `<tr><td colspan="4" class="empty">No interfaces — add one per hub to route between</td></tr>`; return; }
   tb.innerHTML = data.map(i => `<tr>
-    <td><span class="badge badge-blue">${i.HubName_str}</span></td>
-    <td class="mono">${i.IpAddress_ip}</td>
-    <td class="mono">${i.SubnetMask_ip}</td>
-    <td><button class="btn btn-danger btn-sm" onclick="deleteL3Interface('${i.HubName_str}','${i.IpAddress_ip}','${i.SubnetMask_ip}')">Delete</button></td>
+    <td><span class="badge badge-blue">${esc(i.HubName_str)}</span></td>
+    <td class="mono">${esc(i.IpAddress_ip)}</td>
+    <td class="mono">${esc(i.SubnetMask_ip)}</td>
+    <td><button class="btn btn-danger btn-sm" onclick="deleteL3Interface(${jsArg(i.HubName_str)},${jsArg(i.IpAddress_ip)},${jsArg(i.SubnetMask_ip)})">Delete</button></td>
   </tr>`).join('');
 }
 
@@ -3274,11 +3282,11 @@ async function loadL3Routes() {
   if (!data) return;
   if (!data.length) { tb.innerHTML = `<tr><td colspan="5" class="empty">No static routes</td></tr>`; return; }
   tb.innerHTML = data.map(r => `<tr>
-    <td class="mono">${r.NetworkAddress_ip}</td>
-    <td class="mono">${r.SubnetMask_ip}</td>
-    <td class="mono">${r.GatewayAddress_ip}</td>
+    <td class="mono">${esc(r.NetworkAddress_ip)}</td>
+    <td class="mono">${esc(r.SubnetMask_ip)}</td>
+    <td class="mono">${esc(r.GatewayAddress_ip)}</td>
     <td>${r.Metric_u32}</td>
-    <td><button class="btn btn-danger btn-sm" onclick="deleteL3Route('${r.NetworkAddress_ip}','${r.SubnetMask_ip}','${r.GatewayAddress_ip}',${r.Metric_u32})">Delete</button></td>
+    <td><button class="btn btn-danger btn-sm" onclick="deleteL3Route(${jsArg(r.NetworkAddress_ip)},${jsArg(r.SubnetMask_ip)},${jsArg(r.GatewayAddress_ip)},${Number(r.Metric_u32)||1})">Delete</button></td>
   </tr>`).join('');
 }
 
@@ -3340,12 +3348,12 @@ async function loadBridges() {
   if (!data) return;
   if (!data.length) { tb.innerHTML = `<tr><td colspan="6" class="empty">No local bridges</td></tr>`; return; }
   tb.innerHTML = data.map(b => `<tr>
-    <td><strong>${b.HubNameLB_str}</strong></td>
-    <td class="mono">${b.DeviceName_str}</td>
+    <td><strong>${esc(b.HubNameLB_str)}</strong></td>
+    <td class="mono">${esc(b.DeviceName_str)}</td>
     <td>${b.TapMode_bool ? '<span class="badge badge-blue">TAP</span>' : '<span class="badge badge-yellow">Ethernet</span>'}</td>
     <td>${b.Active_bool ? '<span class="badge badge-green">Active</span>' : '<span class="badge badge-red">Inactive</span>'}</td>
     <td>${b.Online_bool ? '<span class="badge badge-green">Online</span>' : '<span class="badge badge-red">Offline</span>'}</td>
-    <td><button class="btn btn-danger btn-sm" onclick="deleteBridge('${b.HubNameLB_str}','${b.DeviceName_str}')">Delete</button></td>
+    <td><button class="btn btn-danger btn-sm" onclick="deleteBridge(${jsArg(b.HubNameLB_str)},${jsArg(b.DeviceName_str)})">Delete</button></td>
   </tr>`).join('');
 }
 
@@ -3411,9 +3419,9 @@ async function loadListeners() {
       <td style="color:#e05252;font-size:.8rem">${l.Errors_bool ? 'Error' : ''}</td>
       <td style="display:flex;gap:.35rem">
         ${enabled
-          ? `<button class="btn btn-warning btn-sm" onclick="disableListener(${l.Ports_u32})">Disable</button>`
-          : `<button class="btn btn-primary btn-sm"  onclick="enableListener(${l.Ports_u32})">Enable</button>`}
-        <button class="btn btn-danger btn-sm" onclick="deleteListener(${l.Ports_u32})">Delete</button>
+          ? `<button class="btn btn-warning btn-sm" onclick="disableListener(${Number(l.Ports_u32)})">Disable</button>`
+          : `<button class="btn btn-primary btn-sm"  onclick="enableListener(${Number(l.Ports_u32)})">Enable</button>`}
+        <button class="btn btn-danger btn-sm" onclick="deleteListener(${Number(l.Ports_u32)})">Delete</button>
       </td>
     </tr>`;
   }).join('');
@@ -3583,7 +3591,7 @@ async function loadAcl() {
     <td class="mono">${r.SrcPortStart_u32}–${r.SrcPortEnd_u32}</td>
     <td class="mono">${r.DestPortStart_u32}–${r.DestPortEnd_u32}</td>
     <td>${r.Active_bool ? '<span class="badge badge-green">Yes</span>' : '<span class="badge badge-yellow">No</span>'}</td>
-    <td><button class="btn btn-danger btn-sm" onclick="deleteAclRule(${r.Id_u32})">Delete</button></td>
+    <td><button class="btn btn-danger btn-sm" onclick="deleteAclRule(${Number(r.Id_u32)})">Delete</button></td>
   </tr>`).join('');
 }
 

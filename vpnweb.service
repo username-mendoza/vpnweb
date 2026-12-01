@@ -5,12 +5,31 @@ After=network.target
 [Service]
 Type=simple
 User=vpnweb
+Group=vpnweb
 WorkingDirectory=/opt/vpnweb
-ExecStart=/usr/bin/python3 -m uvicorn main:app \
-    --host 0.0.0.0 \
-    --port 8080
+
+# Writable state (config, tokens, registry, profiles, certs) — kept out of the
+# code directory so the code can stay read-only to the service.
+StateDirectory=vpnweb
+StateDirectoryMode=0700
+Environment=VPNWEB_DATA_DIR=/var/lib/vpnweb
+Environment=RCLONE_CONFIG=/var/lib/vpnweb/rclone.conf
+# Behind a reverse proxy: its IP, so the real client IP (CF-Connecting-IP /
+# X-Forwarded-For) is used for login rate limiting. Leave empty if not proxied.
+Environment=VPNWEB_TRUSTED_PROXIES=
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+ExecStart=/usr/bin/python3 -m uvicorn main:app --host 0.0.0.0 --port 8080
 Restart=on-failure
 RestartSec=5
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
 
 [Install]
 WantedBy=multi-user.target

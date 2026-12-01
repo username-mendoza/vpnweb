@@ -40,13 +40,18 @@ SOFTETHER_HOST = "127.0.0.1"
 SOFTETHER_PORT = 5555
 VPNCMD = "/opt/vpnserver/vpncmd"
 
-CERTS_DIR = _pl.Path(__file__).parent / "generated_certs"
-CERTS_DIR.mkdir(exist_ok=True)
+# Writable state lives in VPNWEB_DATA_DIR (e.g. /var/lib/vpnweb under systemd),
+# so the code directory can stay read-only to the service. Defaults to the
+# code directory for manual runs.
+DATA_DIR = _pl.Path(os.environ.get("VPNWEB_DATA_DIR") or _pl.Path(__file__).parent)
 
-CONFIG_FILE    = _pl.Path(__file__).parent / "config.json"
-USER_META_FILE = _pl.Path(__file__).parent / "user_meta.json"
-TOKENS_FILE    = _pl.Path(__file__).parent / "registration_tokens.json"
-REGISTRY_FILE  = _pl.Path(__file__).parent / "yubikey_registry.json"
+CERTS_DIR = DATA_DIR / "generated_certs"
+CERTS_DIR.mkdir(exist_ok=True, mode=0o700)
+
+CONFIG_FILE    = DATA_DIR / "config.json"
+USER_META_FILE = DATA_DIR / "user_meta.json"
+TOKENS_FILE    = DATA_DIR / "registration_tokens.json"
+REGISTRY_FILE  = DATA_DIR / "yubikey_registry.json"
 
 _config_lock   = asyncio.Lock()
 _meta_lock     = asyncio.Lock()
@@ -54,18 +59,31 @@ _tokens_lock   = asyncio.Lock()
 _registry_lock = asyncio.Lock()
 
 def _load_json_file(path: _pl.Path, default):
-    if path.exists():
-        try:
-            with open(path) as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return default
+    if not path.exists():
+        return default
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception as e:
+        # Never fall back to the default here: the next save would overwrite
+        # the corrupt file with it and silently wipe tokens/registry/config.
+        raise HTTPException(500, f"Data file {path.name} is unreadable ({e}) — restore it from backup")
 
-def _save_json_file(path: _pl.Path, data):
-    with open(path, "w") as f:
-        json.dump(data, f, indent=2)
-    os.chmod(path, 0o600)
+def _save_json_file(path: _pl.Path, data, mode: int = 0o600):
+    """Write atomically (temp file + rename) so a crash mid-write can't leave
+    a truncated file behind."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try: os.unlink(tmp)
+        except OSError: pass
+        raise
 
 def _load_config()   -> dict: return _load_json_file(CONFIG_FILE,    {})
 def _load_meta()     -> dict: return _load_json_file(USER_META_FILE, {})
@@ -86,8 +104,26 @@ _login_attempts: dict[str, list] = {}
 _LOGIN_MAX = 10
 _LOGIN_WINDOW = 60
 
+# Reverse proxies whose forwarded client-IP headers we trust (comma-separated,
+# set via the systemd unit). Only requests whose TCP peer is one of these may
+# supply a client IP; anyone else connecting directly can't spoof one.
+TRUSTED_PROXIES = {p.strip() for p in os.environ.get("VPNWEB_TRUSTED_PROXIES", "").split(",") if p.strip()}
+
+def _client_ip(request: Request) -> str:
+    peer = request.client.host if request.client else ""
+    if peer in TRUSTED_PROXIES:
+        # Cloudflare sets CF-Connecting-IP to the real visitor; HAProxy passes it through
+        fwd = request.headers.get("cf-connecting-ip") or \
+              request.headers.get("x-forwarded-for", "").split(",")[0]
+        if fwd.strip():
+            return fwd.strip()
+    return peer
+
 def _check_login_rate(ip: str):
     now = time.time()
+    if len(_login_attempts) > 1000:  # drop stale IPs so the dict can't grow forever
+        for k in [k for k, v in _login_attempts.items() if not v or now - v[-1] >= _LOGIN_WINDOW]:
+            _login_attempts.pop(k, None)
     attempts = [t for t in _login_attempts.get(ip, []) if now - t < _LOGIN_WINDOW]
     if len(attempts) >= _LOGIN_MAX:
         raise HTTPException(429, "Too many login attempts — try again later")
@@ -96,7 +132,7 @@ def _check_login_rate(ip: str):
 
 # --- Profiles ---
 
-PROFILES_FILE = os.path.join(os.path.dirname(__file__), "profiles.json")
+PROFILES_FILE = str(DATA_DIR / "profiles.json")
 
 def load_profiles() -> list:
     if not os.path.exists(PROFILES_FILE):
@@ -107,8 +143,7 @@ def load_profiles() -> list:
         return json.load(f)
 
 def save_profiles(profiles: list):
-    with open(PROFILES_FILE, "w") as f:
-        json.dump(profiles, f, indent=2)
+    _save_json_file(_pl.Path(PROFILES_FILE), profiles, mode=0o640)
 
 class ProfileModel(BaseModel):
     name: str
@@ -124,8 +159,13 @@ def get_password(request: Request) -> str:
     return sessions_data[token]["password"]
 
 @app.get("/api/profiles")
-async def get_profiles():
-    return load_profiles()
+async def get_profiles(request: Request):
+    profiles = load_profiles()
+    token = request.cookies.get("vpnweb_sid")
+    if token and token in sessions_data:
+        return profiles
+    # Not logged in: the login dropdown only needs names — don't leak server addresses
+    return [{"id": p["id"], "name": p["name"]} for p in profiles]
 
 @app.post("/api/profiles")
 async def create_profile(body: ProfileModel, pw: str = Depends(get_password)):
@@ -1542,7 +1582,7 @@ async def _probe_host(host: str, port: int, password: str) -> bool:
 
 @app.post("/api/login")
 async def login(body: LoginRequest, request: Request):
-    _check_login_rate(request.client.host)
+    _check_login_rate(_client_ip(request))
     profiles = load_profiles()
     profile = next((p for p in profiles if p["id"] == body.profile_id), None)
     if not profile and profiles:
@@ -1573,6 +1613,9 @@ async def login(body: LoginRequest, request: Request):
     if host is None:
         raise last_exc or HTTPException(status_code=502, detail="Could not reach server on any configured address")
 
+    now = time.time()
+    for t in [t for t, d in sessions_data.items() if now - d.get("last_seen", 0) > SESSION_TIMEOUT]:
+        sessions_data.pop(t, None)
     token = secrets.token_hex(32)
     sessions_data[token] = {
         "password": body.password,
@@ -2158,7 +2201,7 @@ async def generate_user_cert(hub: str, username: str, body: UserCertGenerate, pw
         name=cn.encode(), key=key, cert=cert, cas=None,
         encryption_algorithm=_serialization.NoEncryption()
     )
-    (_cert_path(hub, username)).write_bytes(p12)
+    _write_private(_cert_path(hub, username), p12)
     return {"ok": True}
 
 @app.get("/api/hubs/{hub}/users/{username}/cert/p12")
@@ -2191,6 +2234,19 @@ def _ovpn_host(request: Request, remote_host: Optional[str]) -> str:
     return browser_host or rpc
 
 
+def _registration_vpn_host(request: Request, rec: dict) -> str:
+    """Hostname for the `remote` line of a registration .ovpn. The public page
+    has no session, so _ovpn_host() would fall back to the browser's Host header —
+    behind Cloudflare that is the web hostname, which can't carry OpenVPN UDP.
+    Priority: configured vpn_host > the profile's (non-loopback) host > Host header."""
+    configured = _load_config().get("registration", {}).get("vpn_host", "").strip()
+    if configured:
+        return configured
+    h = str(rec.get("host", ""))
+    if h and h not in ("127.0.0.1", "::1", "localhost") and _SAFE_HOST_RE.match(h):
+        return h
+    return request.headers.get("host", "").split(":")[0] or h
+
 @app.get("/api/hubs/{hub}/users/{username}/ovpn")
 async def download_user_ovpn(
     hub: str, username: str, pkcs11_id: str,
@@ -2198,6 +2254,8 @@ async def download_user_ovpn(
     remote_host: Optional[str] = None,
     pw: str = Depends(get_password)
 ):
+    if any(c in pkcs11_id for c in "'\r\n\\"):
+        raise HTTPException(400, "Invalid pkcs11_id")
     host = _rpc_host.get()
     port = _rpc_port.get()
     ovpn_host = _ovpn_host(request, remote_host)
@@ -3107,6 +3165,7 @@ class SmtpConfigModel(BaseModel):
 class RegistrationConfigModel(BaseModel):
     token_expiry_hours: int = 72
     base_url: str = ""
+    vpn_host: str = ""  # public VPN hostname written into registration .ovpn files
 
 @app.get("/api/config/smtp")
 async def get_smtp_config(pw: str = Depends(get_password)):
@@ -3163,9 +3222,11 @@ async def get_registration_config(pw: str = Depends(get_password)):
 
 @app.put("/api/config/registration")
 async def set_registration_config(body: RegistrationConfigModel, pw: str = Depends(get_password)):
+    if body.vpn_host and not _SAFE_HOST_RE.match(body.vpn_host.strip()):
+        raise HTTPException(400, "Invalid VPN hostname")
     async with _config_lock:
         cfg = _load_config()
-        cfg["registration"] = body.dict()
+        cfg["registration"] = {**body.dict(), "vpn_host": body.vpn_host.strip()}
         _save_json_file(CONFIG_FILE, cfg)
     return {"ok": True}
 
@@ -3209,8 +3270,10 @@ def _make_reg_token(hub: str, username: str, host: str, port: int, password: str
     _save_json_file(TOKENS_FILE, tokens)
     return token
 
-def _validate_token(token: str) -> dict:
-    tokens = _load_tokens()
+def _token_rec(tokens: dict, token: str, *, allow_used: bool = False,
+               require_activated: bool = False) -> dict:
+    """Single place for registration-token checks. Expired and revoked tokens
+    are always rejected; used ones only where allow_used=True."""
     rec = tokens.get(token)
     if not rec:
         raise HTTPException(404, "Invalid or expired registration link")
@@ -3218,9 +3281,70 @@ def _validate_token(token: str) -> dict:
         raise HTTPException(410, "Registration link has expired")
     if rec.get("revoked"):
         raise HTTPException(410, "This invitation has been superseded — ask admin for a new link")
-    if rec.get("used"):
+    if rec.get("used") and not allow_used:
         raise HTTPException(409, "Certificate already downloaded — ask admin for a new link")
+    if require_activated and not rec.get("activated"):
+        raise HTTPException(400, "Certificate not yet generated — click Generate first")
     return rec
+
+def _validate_token(token: str) -> dict:
+    return _token_rec(_load_tokens(), token)
+
+_TOKEN_KEEP_DAYS = 30
+
+def _prune_tokens(tokens: dict) -> bool:
+    """Scrub the admin password from tokens that no longer need it (activated,
+    used, revoked or expired) and drop tokens expired for over _TOKEN_KEEP_DAYS.
+    Returns True if anything changed."""
+    now = _dt.datetime.utcnow()
+    changed = False
+    for t, rec in list(tokens.items()):
+        try:
+            exp = _dt.datetime.fromisoformat(rec["expires_at"])
+        except (KeyError, ValueError):
+            exp = now
+        if now > exp + _dt.timedelta(days=_TOKEN_KEEP_DAYS):
+            del tokens[t]
+            changed = True
+            continue
+        done = rec.get("activated") or rec.get("used") or rec.get("revoked") or now > exp
+        if done and "admin_password" in rec:
+            rec.pop("admin_password")
+            changed = True
+    return changed
+
+@app.on_event("startup")
+async def _startup_prune_tokens():
+    async with _tokens_lock:
+        tokens = _load_tokens()
+        if _prune_tokens(tokens):
+            _save_json_file(TOKENS_FILE, tokens)
+    # Private keys on disk must not be world-readable
+    for p in CERTS_DIR.glob("*.p12"):
+        os.chmod(p, 0o600)
+
+def _write_private(path: _pl.Path, data: bytes):
+    """Write a private-key file atomically with 0600 permissions."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try: os.unlink(tmp)
+        except OSError: pass
+        raise
+
+def _discard_p12(hub: str, username: str):
+    """Delete a registration .p12 once it has been delivered — the server
+    must not keep a copy of a key that now lives on the user's device."""
+    p = _cert_path_or_none(hub, username)
+    if p:
+        try: p.unlink()
+        except FileNotFoundError: pass
+
+_SERIAL_RE = re.compile(r'^\d{1,12}$')
 
 _SAFE_NAME_RE = re.compile(r'^[a-zA-Z0-9_\-\.]{1,64}$')
 
@@ -3293,6 +3417,7 @@ async def send_user_invite(hub: str, username: str, body: UserInviteBody,
         for t, rec in existing.items():
             if rec.get("hub") == hub and rec.get("username") == username and not rec.get("used"):
                 rec["revoked"] = True
+        _prune_tokens(existing)  # also scrubs the password from the just-revoked ones
         _save_json_file(TOKENS_FILE, existing)
         token = _make_reg_token(hub, username, host, port, pw, cert_params, expiry_hours)
 
@@ -3316,15 +3441,11 @@ async def get_register_info(token: str):
 async def activate_registration(token: str):
     async with _tokens_lock:
         tokens = _load_tokens()
-        rec = tokens.get(token)
-        if not rec:
-            raise HTTPException(404, "Invalid or expired registration link")
-        if _dt.datetime.utcnow() > _dt.datetime.fromisoformat(rec["expires_at"]):
-            raise HTTPException(410, "Registration link has expired")
-        if rec.get("used"):
-            raise HTTPException(409, "Certificate already downloaded — ask admin for a new link")
+        rec = _token_rec(tokens, token)  # also rejects revoked (superseded) links
         if rec.get("activated"):
             return {"ok": True}
+        if not rec.get("admin_password"):
+            raise HTTPException(410, "Registration link is no longer valid — ask admin for a new link")
 
         hub      = rec["hub"]
         username = rec["username"]
@@ -3374,9 +3495,23 @@ async def activate_registration(token: str):
             name=cn.encode(), key=key, cert=cert, cas=None,
             encryption_algorithm=_serialization.NoEncryption()
         )
-        (_cert_path(hub, username)).write_bytes(p12)
+        _write_private(_cert_path(hub, username), p12)
+
+        # Fetch what the .ovpn profile needs now, while we still hold the admin
+        # password, so the password can be dropped from the token right away.
+        try:
+            ovpn_cfg = await _rpc_direct("GetOpenVpnSstpConfig", {}, host, port, password)
+            rec["ovpn_port"] = ovpn_cfg.get("OpenVPNPortList_str", "1194").split(",")[0].strip() or "1194"
+        except Exception:
+            rec["ovpn_port"] = "1194"
+        try:
+            info = await _rpc_direct("GetServerCert", {}, host, port, password)
+            rec["ca_pem"] = _der_to_pem(base64.b64decode(info.get("Cert_bin", "")))
+        except Exception:
+            pass  # ovpn/connect reports the missing CA
 
         rec["activated"] = True
+        rec.pop("admin_password", None)
         tokens[token] = rec
         _save_json_file(TOKENS_FILE, tokens)
 
@@ -3394,17 +3529,7 @@ async def download_register_p12(token: str):
     # Validate and mark used atomically to prevent double-download race
     async with _tokens_lock:
         tokens = _load_tokens()
-        rec = tokens.get(token)
-        if not rec:
-            raise HTTPException(404, "Invalid or expired registration link")
-        if _dt.datetime.utcnow() > _dt.datetime.fromisoformat(rec["expires_at"]):
-            raise HTTPException(410, "Registration link has expired")
-        if rec.get("revoked"):
-            raise HTTPException(410, "This invitation has been superseded — ask admin for a new link")
-        if rec.get("used"):
-            raise HTTPException(409, "Certificate already downloaded — ask admin for a new link")
-        if not rec.get("activated"):
-            raise HTTPException(400, "Certificate not yet generated — click Generate first")
+        rec = _token_rec(tokens, token, require_activated=True)
         tokens[token]["used"] = True
         tokens[token].pop("admin_password", None)
         _save_json_file(TOKENS_FILE, tokens)
@@ -3419,36 +3544,29 @@ async def download_register_p12(token: str):
         entry["invite_status"] = "used"
         meta[_meta_key(hub, username)] = entry
         _save_json_file(USER_META_FILE, meta)
+    p12_bytes = p12_path.read_bytes()
+    _discard_p12(hub, username)
     return Response(
-        content=p12_path.read_bytes(),
+        content=p12_bytes,
         media_type="application/x-pkcs12",
         headers={"Content-Disposition": f'attachment; filename="{username}_{hub}.p12"'}
     )
 
 @app.get("/api/register/{token}/ovpn/connect")
 async def download_register_ovpn_connect(token: str, request: Request, serial: Optional[str] = None):
-    # .ovpn has no private key — allow download even after token is marked used
-    tokens = _load_tokens()
-    rec = tokens.get(token)
-    if not rec:
-        raise HTTPException(404, "Invalid or expired registration link")
-    if _dt.datetime.utcnow() > _dt.datetime.fromisoformat(rec["expires_at"]):
-        raise HTTPException(410, "Registration link has expired")
-    if not rec.get("activated"):
-        raise HTTPException(400, "Certificate not yet generated — click Generate first")
+    # .ovpn has no private key — allow download even after token is marked used.
+    # CA + port were captured at activation, so no admin password is needed here
+    # (previously this read rec["admin_password"], which /complete had already
+    # removed — so the .ovpn import after YubiKey setup always failed).
+    rec = _token_rec(_load_tokens(), token, allow_used=True, require_activated=True)
+    if serial is not None and not _SERIAL_RE.match(serial):
+        raise HTTPException(400, "Invalid serial")
     hub = rec["hub"]; username = rec["username"]
-    host = rec["host"]; port = rec["port"]; password = rec["admin_password"]
-    ovpn_host = _ovpn_host(request, None)
-    try:
-        ovpn_cfg = await _rpc_direct("GetOpenVpnSstpConfig", {}, host, port, password)
-        ovpn_port = ovpn_cfg.get("OpenVPNPortList_str", "1194").split(",")[0].strip()
-    except Exception:
-        ovpn_port = "1194"
-    try:
-        info = await _rpc_direct("GetServerCert", {}, host, port, password)
-        ca_pem = _der_to_pem(base64.b64decode(info.get("Cert_bin", "")))
-    except Exception:
-        raise HTTPException(500, "Could not retrieve server CA certificate")
+    ca_pem = rec.get("ca_pem", "")
+    if not ca_pem:
+        raise HTTPException(500, "Server CA certificate not available — ask admin for a new link")
+    ovpn_port = rec.get("ovpn_port", "1194")
+    ovpn_host = _registration_vpn_host(request, rec)
     pkcs11_lines = ""
     if serial:
         pkcs11_id = (
@@ -3480,16 +3598,7 @@ async def download_register_ovpn_connect(token: str, request: Request, serial: O
 @app.get("/api/register/{token}/p12-raw")
 async def download_register_p12_raw(token: str):
     """Return raw p12 bytes for the helper to program into YubiKey (no used-marking)."""
-    tokens = _load_tokens()
-    rec = tokens.get(token)
-    if not rec:
-        raise HTTPException(404, "Invalid registration token")
-    if _dt.datetime.utcnow() > _dt.datetime.fromisoformat(rec["expires_at"]):
-        raise HTTPException(410, "Registration link has expired")
-    if rec.get("revoked"):
-        raise HTTPException(410, "This invitation has been superseded — ask admin for a new link")
-    if not rec.get("activated"):
-        raise HTTPException(400, "Certificate not yet generated")
+    rec = _token_rec(_load_tokens(), token, require_activated=True)  # rejects used tokens
     hub = rec["hub"]; username = rec["username"]
     p12_path = _cert_path(hub, username)
     if not p12_path.exists():
@@ -3504,10 +3613,7 @@ async def download_register_p12_raw(token: str):
 @app.get("/api/register/{token}/installer")
 async def download_register_installer(token: str):
     """Serve VPNSetup.exe, gated by a valid registration token."""
-    tokens = _load_tokens()
-    rec = tokens.get(token)
-    if not rec:
-        raise HTTPException(404, "Invalid registration token")
+    _token_rec(_load_tokens(), token, allow_used=True)
     installer = _pl.Path(__file__).parent / "static" / "VPNSetup.exe"
     if not installer.exists():
         raise HTTPException(404, "Installer not available on this server")
@@ -3521,14 +3627,7 @@ async def download_register_installer(token: str):
 @app.get("/api/register/{token}/puk")
 async def get_register_puk(token: str):
     """Return system PUK for the helper to program into YubiKey."""
-    tokens = _load_tokens()
-    rec = tokens.get(token)
-    if not rec:
-        raise HTTPException(404, "Invalid registration token")
-    if _dt.datetime.utcnow() > _dt.datetime.fromisoformat(rec["expires_at"]):
-        raise HTTPException(410, "Registration link has expired")
-    if not rec.get("activated"):
-        raise HTTPException(400, "Certificate not yet generated")
+    _token_rec(_load_tokens(), token, require_activated=True)  # rejects used/revoked
     cfg = _load_config()
     puk = cfg.get("puk", "12345678")
     return {"puk": puk}
@@ -3542,16 +3641,10 @@ class RegisterCompleteBody(BaseModel):
 async def register_complete(token: str, body: RegisterCompleteBody):
     """Called by helper after YubiKey programming — marks token used and sends PIN email."""
     async with _tokens_lock:
+        if body.serial and not _SERIAL_RE.match(body.serial):
+            raise HTTPException(400, "Invalid serial")
         tokens = _load_tokens()
-        rec = tokens.get(token)
-        if not rec:
-            raise HTTPException(404, "Invalid registration token")
-        if _dt.datetime.utcnow() > _dt.datetime.fromisoformat(rec["expires_at"]):
-            raise HTTPException(410, "Registration link has expired")
-        if rec.get("revoked"):
-            raise HTTPException(410, "This invitation has been superseded — ask admin for a new link")
-        if not rec.get("activated"):
-            raise HTTPException(400, "Certificate not yet generated")
+        rec = _token_rec(tokens, token, require_activated=True)  # one-shot: rejects replays
         tokens[token]["used"] = True
         tokens[token].pop("admin_password", None)
         if body.serial:
@@ -3559,6 +3652,7 @@ async def register_complete(token: str, body: RegisterCompleteBody):
         _save_json_file(TOKENS_FILE, tokens)
 
     hub = rec["hub"]; username = rec["username"]
+    _discard_p12(hub, username)  # key is on the YubiKey now
     async with _meta_lock:
         meta = _load_meta()
         entry = meta.get(_meta_key(hub, username), {})
@@ -3590,8 +3684,13 @@ async def register_complete(token: str, body: RegisterCompleteBody):
     if backup_cfg.get("auto_backup", True) and backup_cfg.get("rclone_remote"):
         try:
             await _run_rclone_backup()
-        except Exception:
-            pass
+        except Exception as e:
+            # Don't fail registration, but make the failure visible in Settings
+            # (it used to be swallowed, leaving a stale "ok" status for months)
+            async with _config_lock:
+                cfg = _load_config()
+                cfg.setdefault("backup", {})["last_backup_status"] = f"error: {e}"
+                _save_json_file(CONFIG_FILE, cfg)
 
     # Send PIN email (best-effort — don't fail registration if email fails)
     if body.pin:
