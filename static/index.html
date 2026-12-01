@@ -1948,7 +1948,10 @@ function generatePassword() {
   if (useSyms) charset += syms;
   const bytes = new Uint32Array(length);
   crypto.getRandomValues(bytes);
-  let pw = Array.from(bytes, b => charset[b % charset.length]).join('');
+  // First char is always a letter — a leading symbol (e.g. "=") caused problems
+  const letters = lower + upper;
+  let pw = Array.from(bytes, (b, i) => i === 0 ? letters[b % letters.length]
+                                               : charset[b % charset.length]).join('');
   document.getElementById('user-pw').value = pw;
   document.getElementById('user-pw2').value = pw;
   document.getElementById('user-pw').type = 'text';

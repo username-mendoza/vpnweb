@@ -1,0 +1,7 @@
+v1.3.19 (2026-12-01)
+--------------------
+Fix: the Create User password generator could produce a password starting
+with a symbol (e.g. "="), which caused problems for users. The first
+character is now always a letter (a-z or A-Z); the remaining characters
+still use the full selected charset (letters, plus numbers/symbols if
+enabled).
