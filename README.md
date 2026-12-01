@@ -114,6 +114,27 @@ Generated `.p12` certificates are stored in `generated_certs/` (also excluded fr
 
 > The YK1 patch for SoftEther is required on the server side. See [SoftEtherVPN-YK1](https://github.com/username-mendoza/SoftEtherVPN-YK1).
 
+## Two-factor login
+
+Settings → **Two-factor login** adds a 6-digit code from an authenticator app
+(Google Authenticator, Microsoft Authenticator, Authy, Aegis, 1Password,
+Bitwarden, any TOTP app) to the admin login. One setup covers all admins —
+everyone scans the same QR code. Ten one-time backup codes are shown when it
+is turned on; any of them works in place of the app code.
+
+The code is checked before the password is sent to SoftEther, so without a
+valid code the password can't be brute-forced through the login page.
+
+QR codes need the `segno` package (`apt install python3-segno` or
+`pip install segno`); without it the setup shows the key for manual entry.
+
+**Locked out** (lost phone and backup codes): on the server, set
+`"totp": {"enabled": false}` in `config.json` (in `VPNWEB_DATA_DIR`), e.g.
+
+```bash
+sudo -u vpnweb python3 -c "import json;p='/var/lib/vpnweb/config.json';c=json.load(open(p));c['totp']={'enabled':False};json.dump(c,open(p,'w'),indent=2)"
+```
+
 ## Self-service registration (Windows installer)
 
 Instead of generating and handing off a `.p12` manually, an admin can send the

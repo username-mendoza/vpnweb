@@ -145,6 +145,9 @@
     <div class="form-row">
       <input type="password" id="login-pw" placeholder="Admin password" onkeydown="if(event.key==='Enter')doLogin()">
     </div>
+    <div class="form-row" id="login-otp-row" style="display:none">
+      <input type="text" id="login-otp" placeholder="Authenticator code (or backup code)" inputmode="numeric" autocomplete="one-time-code" onkeydown="if(event.key==='Enter')doLogin()">
+    </div>
     <div class="error-msg" id="login-err"></div>
     <button class="btn btn-primary btn-full" id="login-btn" onclick="doLogin()">Connect</button>
   </div>
@@ -711,6 +714,44 @@
           <div class="form-row"><label>VPN hostname <span style="color:#555;font-weight:400">public address in registration .ovpn files (not a Cloudflare-proxied name)</span></label><input type="text" id="reg-vpnhost" placeholder="vpn.example.com"></div>
           <button class="btn btn-primary btn-sm" onclick="saveRegConfig()">Save</button>
           <div class="error-msg" id="reg-err"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Two-factor login</div>
+          <p style="font-size:.82rem;color:#666;margin:-.25rem 0 .85rem">Ask for a 6-digit code from an authenticator app after the admin password. Works with Google Authenticator, Microsoft Authenticator, Authy, Aegis, 1Password, Bitwarden and any other TOTP app. One setup covers every admin: each admin scans the same QR code.</p>
+          <div id="twofa-state" style="font-size:.85rem;margin-bottom:.75rem;color:#888">Loading…</div>
+
+          <div id="twofa-off" style="display:none">
+            <button class="btn btn-primary btn-sm" onclick="twofaSetup()">Set up two-factor login</button>
+          </div>
+
+          <div id="twofa-setup" style="display:none">
+            <ol style="font-size:.83rem;color:#aaa;padding-left:1.1rem;margin:0 0 .75rem;line-height:1.6">
+              <li>In your authenticator app, add an account and scan this code.</li>
+              <li>Enter the 6-digit code the app shows to turn it on.</li>
+            </ol>
+            <div id="twofa-qr" style="background:#fff;display:inline-block;border-radius:8px;padding:6px;line-height:0"></div>
+            <div style="font-size:.78rem;color:#888;margin:.6rem 0 .75rem">Can't scan? Enter this key manually (time-based):<br><code id="twofa-key" style="font-size:.9rem;color:#c8cce0;letter-spacing:.05em;word-break:break-all"></code></div>
+            <div style="display:flex;gap:.5rem;flex-wrap:wrap">
+              <input type="text" id="twofa-setup-code" placeholder="123456" inputmode="numeric" autocomplete="one-time-code" style="width:8rem">
+              <button class="btn btn-primary btn-sm" onclick="twofaEnable()">Turn on</button>
+              <button class="btn btn-ghost btn-sm" onclick="loadTwoFa()">Cancel</button>
+            </div>
+          </div>
+
+          <div id="twofa-on" style="display:none">
+            <div style="display:flex;gap:.5rem;flex-wrap:wrap;align-items:center">
+              <input type="text" id="twofa-manage-code" placeholder="Current code" inputmode="numeric" autocomplete="one-time-code" style="width:9rem">
+              <button class="btn btn-ghost btn-sm" onclick="twofaNewBackupCodes()">New backup codes</button>
+              <button class="btn btn-danger btn-sm" onclick="twofaDisable()">Turn off</button>
+            </div>
+          </div>
+
+          <div id="twofa-codes" style="display:none;margin-top:.85rem;background:#0f1117;border:1px solid #2a2d3e;border-radius:8px;padding:.75rem 1rem">
+            <div style="font-size:.83rem;color:#e0a040;margin-bottom:.5rem">Save these backup codes now — they are shown only once. Each works one time instead of an authenticator code, e.g. if you lose your phone.</div>
+            <div id="twofa-codes-list" style="font-family:monospace;font-size:.9rem;color:#c8cce0;display:grid;grid-template-columns:repeat(auto-fill,minmax(8.5rem,1fr));gap:.3rem .9rem"></div>
+          </div>
+          <div class="error-msg" id="twofa-err"></div>
         </div>
 
         <!-- Row 2: YubiKey PUK | Registry Backup -->
@@ -1469,14 +1510,23 @@ async function deleteProfile(id) {
 async function doLogin() {
   const pw = document.getElementById('login-pw').value;
   const profile_id = document.getElementById('login-profile').value;
+  const otp = document.getElementById('login-otp').value.trim();
   document.getElementById('login-err').textContent = '';
   const btn = document.getElementById('login-btn');
   btn.disabled = true;
   btn.textContent = 'Connecting…';
   try {
-    const resp = await fetch('/api/login', {method:'POST', headers:{'Content-Type':'application/json'}, credentials: 'include', body: JSON.stringify({password: pw, profile_id})});
+    const resp = await fetch('/api/login', {method:'POST', headers:{'Content-Type':'application/json'}, credentials: 'include', body: JSON.stringify({password: pw, profile_id, otp})});
     const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) { document.getElementById('login-err').textContent = data.detail || 'Login failed'; return; }
+    document.getElementById('login-otp').value = '';
+    if (!resp.ok) {
+      document.getElementById('login-err').textContent = data.detail || 'Login failed';
+      if (/authenticator code/i.test(data.detail || '')) {
+        document.getElementById('login-otp-row').style.display = '';
+        document.getElementById('login-otp').focus();
+      }
+      return;
+    }
     invalidateCache();
     document.getElementById('active-profile-name').textContent = data?.profile_name || '';
     showMain();
@@ -1487,6 +1537,9 @@ async function doLogout() { await api('POST', '/api/logout'); invalidateCache();
 
 function showLogin() {
   loadProfilesIntoUI();
+  fetch('/api/auth/2fa/status').then(r => r.json()).then(d => {
+    document.getElementById('login-otp-row').style.display = d.enabled ? '' : 'none';
+  }).catch(() => {});
   document.getElementById('login-screen').style.display = 'flex';
   document.getElementById('main-screen').style.display  = 'none';
   document.getElementById('login-pw').value = '';
@@ -1596,7 +1649,7 @@ function showView(name, navEl) {
     location.hash = 'server/bridges';
     loadBridges();
   }
-  if (name === 'appsettings') { location.hash = 'appsettings'; loadSmtp(); loadPuk(); loadBackup(); }
+  if (name === 'appsettings') { location.hash = 'appsettings'; loadSmtp(); loadPuk(); loadBackup(); loadTwoFa(); }
 }
 
 function openHub(hubName, navEl) {
@@ -2292,6 +2345,81 @@ function esc(s) {
 // esc() alone is not enough there: the browser decodes &#39; back to ' before
 // running the handler, so a name like O'Brien would break out of '...'.
 function jsArg(s) { return esc(JSON.stringify(String(s ?? ''))); }
+
+// ---- Two-factor login ----
+function _twofaMsg(text, ok) {
+  const el = document.getElementById('twofa-err');
+  el.style.color = ok ? '#4caf7e' : '';
+  el.textContent = text || '';
+}
+function _twofaShow(which) {
+  ['twofa-off','twofa-setup','twofa-on'].forEach(id => document.getElementById(id).style.display = id === which ? '' : 'none');
+}
+function _twofaShowCodes(codes) {
+  document.getElementById('twofa-codes-list').innerHTML = codes.map(c => `<span>${esc(c)}</span>`).join('');
+  document.getElementById('twofa-codes').style.display = '';
+}
+async function loadTwoFa() {
+  _twofaMsg('');
+  document.getElementById('twofa-codes').style.display = 'none';
+  try {
+    const d = await api('GET', '/api/auth/2fa?t=' + Date.now());  // query defeats the GET cache
+    if (!d) return;
+    const st = document.getElementById('twofa-state');
+    if (d.enabled) {
+      st.innerHTML = `<span class="badge badge-green">On</span> &nbsp;${d.backup_codes_left} backup code${d.backup_codes_left === 1 ? '' : 's'} left`;
+      _twofaShow('twofa-on');
+    } else {
+      st.innerHTML = '<span class="badge badge-red">Off</span> &nbsp;Only the admin password is needed to log in';
+      _twofaShow('twofa-off');
+    }
+  } catch(e) { _twofaMsg(e.message); }
+}
+async function twofaSetup() {
+  _twofaMsg('');
+  try {
+    const d = await api('POST', '/api/auth/2fa/setup', {});
+    if (!d) return;
+    document.getElementById('twofa-qr').innerHTML = d.qr_svg || '';
+    document.getElementById('twofa-qr').style.display = d.qr_svg ? 'inline-block' : 'none';
+    document.getElementById('twofa-key').textContent = d.secret;
+    document.getElementById('twofa-setup-code').value = '';
+    _twofaShow('twofa-setup');
+    document.getElementById('twofa-setup-code').focus();
+  } catch(e) { _twofaMsg(e.message); }
+}
+async function twofaEnable() {
+  _twofaMsg('');
+  try {
+    const d = await api('POST', '/api/auth/2fa/enable', {code: document.getElementById('twofa-setup-code').value});
+    if (!d) return;
+    await loadTwoFa();
+    _twofaShowCodes(d.backup_codes);
+    _twofaMsg('Two-factor login is on. Next login will ask for a code.', true);
+  } catch(e) { _twofaMsg(e.message); }
+}
+async function twofaDisable() {
+  _twofaMsg('');
+  if (!confirm('Turn off two-factor login? Logging in will need only the admin password.')) return;
+  try {
+    const d = await api('POST', '/api/auth/2fa/disable', {code: document.getElementById('twofa-manage-code').value});
+    if (!d) return;
+    document.getElementById('twofa-manage-code').value = '';
+    await loadTwoFa();
+    _twofaMsg('Two-factor login is off.', true);
+  } catch(e) { _twofaMsg(e.message); }
+}
+async function twofaNewBackupCodes() {
+  _twofaMsg('');
+  try {
+    const d = await api('POST', '/api/auth/2fa/backup-codes', {code: document.getElementById('twofa-manage-code').value});
+    if (!d) return;
+    document.getElementById('twofa-manage-code').value = '';
+    await loadTwoFa();
+    _twofaShowCodes(d.backup_codes);
+    _twofaMsg('New backup codes created. The old ones no longer work.', true);
+  } catch(e) { _twofaMsg(e.message); }
+}
 
 // ---- rclone backup ----
 async function loadBackup() {

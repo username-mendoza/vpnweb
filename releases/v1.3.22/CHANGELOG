@@ -1,0 +1,23 @@
+v1.3.22 (2026-12-01)
+--------------------
+New: two-factor admin login (TOTP, RFC 6238).
+
+Replaces the IP-allowlist idea for this deployment: admins log in from
+anywhere, and Cloudflare Access would need a card on file.
+
+- Settings -> Two-factor login: QR code (segno) + manual key, confirm with a
+  code to turn on. Works with Google Authenticator, Microsoft Authenticator,
+  Authy, Aegis, 1Password, Bitwarden and any TOTP app. One shared secret
+  for all admins.
+- 10 one-time backup codes (stored as SHA-256), shown once; "New backup
+  codes" and "Turn off" both require a current code.
+- Login: the code is checked BEFORE the password is tried against
+  SoftEther, so the password can't be brute-forced without the code. The
+  code is consumed only after the password also succeeds (a password typo
+  doesn't burn it); a used code can't be replayed (last_counter).
+  ±1 time step (30 s) tolerance for clock drift.
+- GET /api/auth/2fa/status (public) tells the login page whether to show
+  the code field.
+- Re-running setup while enabled is refused — turn off first.
+- Lock-out recovery from the server shell documented in README.
+- install.sh installs segno.

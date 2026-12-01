@@ -64,7 +64,7 @@ VENV_PY="$VENV/bin/python3"
 
 info "Installing Python dependencies..."
 $VENV_PY -m pip install --quiet fastapi "uvicorn[standard]" httpx cryptography pydantic \
-    aiosmtplib google-api-python-client google-auth
+    aiosmtplib google-api-python-client google-auth segno
 
 # Profiles
 if [ ! -f "$INSTALL_DIR/profiles.json" ]; then

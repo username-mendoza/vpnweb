@@ -8,6 +8,9 @@ import csv as _csv
 import io
 import re
 import ipaddress
+import urllib.parse
+import hashlib
+import hmac
 import time
 import pathlib as _pl
 from contextvars import ContextVar
@@ -1615,9 +1618,79 @@ async def rpc(method: str, params: dict, admin_password: str = "") -> dict:
 
 # --- Auth ---
 
+# --- Two-factor login (TOTP, RFC 6238) ---
+# Works with any authenticator app: Google/Microsoft Authenticator, Authy,
+# Aegis, 1Password, Bitwarden... Stored in config.json["totp"]:
+#   enabled, secret (base32), pending_secret (during setup),
+#   backup_codes (sha256 hex of unused one-time codes), last_counter (replay guard)
+# Emergency off switch from the server shell: set config.json totp.enabled=false.
+
+_TOTP_STEP = 30
+_TOTP_ISSUER = "vpnweb"
+
+def _totp_code(secret_b32: str, counter: int) -> str:
+    key = base64.b32decode(secret_b32.upper() + "=" * (-len(secret_b32) % 8))
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    off = digest[-1] & 0x0F
+    val = struct.unpack(">I", digest[off:off + 4])[0] & 0x7FFFFFFF
+    return f"{val % 1_000_000:06d}"
+
+def _totp_match(secret_b32: str, code: str, after_counter: int = -1) -> Optional[int]:
+    """Return the matching time-step counter (±1 step for clock drift), or None.
+    Counters <= after_counter are rejected so a code can't be replayed."""
+    code = re.sub(r"\s", "", code or "")
+    if not re.fullmatch(r"\d{6}", code):
+        return None
+    now = int(time.time()) // _TOTP_STEP
+    for c in (now - 1, now, now + 1):
+        if c > after_counter and hmac.compare_digest(_totp_code(secret_b32, c), code):
+            return c
+    return None
+
+def _hash_backup(code: str) -> str:
+    return hashlib.sha256(re.sub(r"[\s-]", "", code).lower().encode()).hexdigest()
+
+def _new_backup_codes(n: int = 10) -> list[str]:
+    alphabet = "abcdefghjkmnpqrstuvwxyz23456789"  # no 0/o/1/l/i
+    return ["".join(secrets.choice(alphabet) for _ in range(5)) + "-" +
+            "".join(secrets.choice(alphabet) for _ in range(5)) for _ in range(n)]
+
+def _second_factor_check(totp: dict, code: str):
+    """Validate an authenticator or backup code WITHOUT consuming it.
+    Returns ("totp", counter) / ("backup", hash) or None."""
+    c = _totp_match(totp.get("secret", ""), code, totp.get("last_counter", -1))
+    if c is not None:
+        return ("totp", c)
+    h = _hash_backup(code or "")
+    if code and h in totp.get("backup_codes", []):
+        return ("backup", h)
+    return None
+
+async def _second_factor_consume(code: str) -> bool:
+    """Re-check and mark the code used (under the config lock)."""
+    async with _config_lock:
+        cfg = _load_config()
+        totp = cfg.get("totp", {})
+        hit = _second_factor_check(totp, code)
+        if not hit:
+            return False
+        kind, val = hit
+        if kind == "totp":
+            totp["last_counter"] = val
+        else:
+            totp["backup_codes"] = [h for h in totp.get("backup_codes", []) if h != val]
+        cfg["totp"] = totp
+        _save_json_file(CONFIG_FILE, cfg)
+        return True
+
+def _totp_enabled() -> bool:
+    t = _load_config().get("totp", {})
+    return bool(t.get("enabled") and t.get("secret"))
+
 class LoginRequest(BaseModel):
     password: str
     profile_id: str = ""
+    otp: str = ""
 
 async def _probe_host(host: str, port: int, password: str) -> bool:
     """Return True if the server at host:port accepts our password."""
@@ -1634,6 +1707,16 @@ async def _probe_host(host: str, port: int, password: str) -> bool:
 @app.post("/api/login")
 async def login(body: LoginRequest, request: Request):
     _check_login_rate(_client_ip(request))
+    # Second factor first: without a valid code the password is never even
+    # tried against SoftEther, so it can't be brute-forced through this page.
+    # The code is only consumed after the password also succeeds, so a typo
+    # in the password doesn't burn the current code.
+    need_2fa = _totp_enabled()
+    if need_2fa:
+        if not body.otp.strip():
+            raise HTTPException(401, "Authenticator code required")
+        if not _second_factor_check(_load_config().get("totp", {}), body.otp):
+            raise HTTPException(401, "Invalid authenticator code")
     profiles = load_profiles()
     profile = next((p for p in profiles if p["id"] == body.profile_id), None)
     if not profile and profiles:
@@ -1664,6 +1747,9 @@ async def login(body: LoginRequest, request: Request):
     if host is None:
         raise last_exc or HTTPException(status_code=502, detail="Could not reach server on any configured address")
 
+    if need_2fa and not await _second_factor_consume(body.otp):
+        raise HTTPException(401, "Authenticator code already used — wait for the next one")
+
     now = time.time()
     for t in [t for t, d in sessions_data.items() if now - d.get("last_seen", 0) > SESSION_TIMEOUT]:
         sessions_data.pop(t, None)
@@ -1688,6 +1774,85 @@ async def logout(request: Request, response: Response):
         sessions_data.pop(token, None)
     response.delete_cookie("vpnweb_sid")
     return {"ok": True}
+
+@app.get("/api/auth/2fa/status")
+async def twofa_status():
+    """Public: tells the login page whether to show the code field."""
+    return {"enabled": _totp_enabled()}
+
+@app.get("/api/auth/2fa")
+async def twofa_info(pw: str = Depends(get_password)):
+    t = _load_config().get("totp", {})
+    return {"enabled": _totp_enabled(), "backup_codes_left": len(t.get("backup_codes", []))}
+
+@app.post("/api/auth/2fa/setup")
+async def twofa_setup(pw: str = Depends(get_password)):
+    """Start enrolment: new pending secret + otpauth URI + QR (SVG)."""
+    if _totp_enabled():
+        raise HTTPException(400, "Two-factor login is already on — turn it off first (needs a code)")
+    secret = base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+    async with _config_lock:
+        cfg = _load_config()
+        cfg.setdefault("totp", {})["pending_secret"] = secret
+        _save_json_file(CONFIG_FILE, cfg)
+    label = urllib.parse.quote(f"{_TOTP_ISSUER}:admin", safe=":")
+    uri = f"otpauth://totp/{label}?secret={secret}&issuer={_TOTP_ISSUER}&algorithm=SHA1&digits=6&period={_TOTP_STEP}"
+    qr_svg = ""
+    try:
+        import segno
+        buf = io.BytesIO()
+        segno.make(uri, error="m").save(buf, kind="svg", scale=5, border=2, dark="#000", light="#fff", xmldecl=False)
+        qr_svg = buf.getvalue().decode()
+    except Exception:
+        pass  # no QR library: the UI shows the key for manual entry
+    return {"secret": " ".join(secret[i:i + 4] for i in range(0, len(secret), 4)),
+            "uri": uri, "qr_svg": qr_svg}
+
+class TwoFaCode(BaseModel):
+    code: str
+
+@app.post("/api/auth/2fa/enable")
+async def twofa_enable(body: TwoFaCode, pw: str = Depends(get_password)):
+    async with _config_lock:
+        cfg = _load_config()
+        t = cfg.get("totp", {})
+        pending = t.get("pending_secret")
+        if not pending:
+            raise HTTPException(400, "Start setup first")
+        c = _totp_match(pending, body.code)
+        if c is None:
+            raise HTTPException(400, "That code doesn't match — check the time on your phone and try the next code")
+        codes = _new_backup_codes()
+        cfg["totp"] = {"enabled": True, "secret": pending, "last_counter": c,
+                       "backup_codes": [_hash_backup(x) for x in codes],
+                       "enabled_at": _dt.datetime.utcnow().isoformat()}
+        _save_json_file(CONFIG_FILE, cfg)
+    return {"ok": True, "backup_codes": codes}
+
+@app.post("/api/auth/2fa/disable")
+async def twofa_disable(body: TwoFaCode, pw: str = Depends(get_password)):
+    if not _totp_enabled():
+        return {"ok": True}
+    if not await _second_factor_consume(body.code):
+        raise HTTPException(400, "Invalid authenticator or backup code")
+    async with _config_lock:
+        cfg = _load_config()
+        cfg["totp"] = {"enabled": False}
+        _save_json_file(CONFIG_FILE, cfg)
+    return {"ok": True}
+
+@app.post("/api/auth/2fa/backup-codes")
+async def twofa_regen_backup(body: TwoFaCode, pw: str = Depends(get_password)):
+    if not _totp_enabled():
+        raise HTTPException(400, "Two-factor login is not enabled")
+    if not await _second_factor_consume(body.code):
+        raise HTTPException(400, "Invalid authenticator or backup code")
+    codes = _new_backup_codes()
+    async with _config_lock:
+        cfg = _load_config()
+        cfg["totp"]["backup_codes"] = [_hash_backup(x) for x in codes]
+        _save_json_file(CONFIG_FILE, cfg)
+    return {"ok": True, "backup_codes": codes}
 
 @app.get("/api/session/info")
 async def session_info(request: Request):
