@@ -1,0 +1,16 @@
+v1.3.18 (2026-12-01)
+--------------------
+Fix: Layer 3 switch interface/route add & delete failed on hubs reached via
+the vpncmd fallback (VPN Azure relay servers, or any server where direct
+JSON-RPC is unreachable).
+
+Root cause — the fallback passed argument names vpncmd does not accept.
+Verified against SoftEther source (Cedar/Command.c, PsRouterIf*/PsRouterTable*):
+- RouterIfAdd takes /HUB and /IP:<ip>/<mask> — there is no /MASK parameter.
+- RouterIfDel takes only /HUB (no /IP or /MASK).
+- RouterTableAdd/RouterTableDel take /NETWORK:<net>/<mask>, /GATEWAY and
+  /METRIC — not separate /MASK and /GW.
+
+Frontend (static/index.html): deleteL3, startL3, stopL3, deleteL3Interface
+and deleteL3Route now catch API errors and show them, instead of failing
+silently with an unhandled promise rejection.

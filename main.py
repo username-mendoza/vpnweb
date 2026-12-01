@@ -1274,16 +1274,13 @@ async def _vpncmd_rpc(method: str, params: dict, host: str, port: int, password:
         name = params.get("Name_str", "")
         await _vc(host, port, password, "RouterIfAdd", name,
                   f"/HUB:{params.get('HubName_str', '')}",
-                  f"/IP:{params.get('IpAddress_ip', '')}",
-                  f"/MASK:{params.get('SubnetMask_ip', '')}")
+                  f"/IP:{params.get('IpAddress_ip', '')}/{params.get('SubnetMask_ip', '')}")
         return {}
 
     if method == "DelL3If":
         name = params.get("Name_str", "")
         await _vc(host, port, password, "RouterIfDel", name,
-                  f"/HUB:{params.get('HubName_str', '')}",
-                  f"/IP:{params.get('IpAddress_ip', '')}",
-                  f"/MASK:{params.get('SubnetMask_ip', '')}")
+                  f"/HUB:{params.get('HubName_str', '')}")
         return {}
 
     if method == "EnumL3Table":
@@ -1299,18 +1296,16 @@ async def _vpncmd_rpc(method: str, params: dict, host: str, port: int, password:
     if method == "AddL3Table":
         name = params.get("Name_str", "")
         await _vc(host, port, password, "RouterTableAdd", name,
-                  f"/NETWORK:{params.get('NetworkAddress_ip', '')}",
-                  f"/MASK:{params.get('SubnetMask_ip', '')}",
-                  f"/GW:{params.get('GatewayAddress_ip', '')}",
+                  f"/NETWORK:{params.get('NetworkAddress_ip', '')}/{params.get('SubnetMask_ip', '')}",
+                  f"/GATEWAY:{params.get('GatewayAddress_ip', '')}",
                   f"/METRIC:{params.get('Metric_u32', 1)}")
         return {}
 
     if method == "DelL3Table":
         name = params.get("Name_str", "")
         await _vc(host, port, password, "RouterTableDel", name,
-                  f"/NETWORK:{params.get('NetworkAddress_ip', '')}",
-                  f"/MASK:{params.get('SubnetMask_ip', '')}",
-                  f"/GW:{params.get('GatewayAddress_ip', '')}",
+                  f"/NETWORK:{params.get('NetworkAddress_ip', '')}/{params.get('SubnetMask_ip', '')}",
+                  f"/GATEWAY:{params.get('GatewayAddress_ip', '')}",
                   f"/METRIC:{params.get('Metric_u32', 1)}")
         return {}
 

@@ -3188,7 +3188,9 @@ async function createL3Switch() {
 
 async function deleteL3(name) {
   if (!confirm(`Delete L3 switch "${name}"?`)) return;
-  await api('DELETE', `/api/l3/${enc(name)}`);
+  try {
+    await api('DELETE', `/api/l3/${enc(name)}`);
+  } catch(e) { alert(e.message); return; }
   if (currentL3 === name) {
     currentL3 = null;
     document.getElementById('l3-detail').style.display = 'none';
@@ -3198,13 +3200,17 @@ async function deleteL3(name) {
 }
 
 async function startL3(name) {
-  await api('POST', `/api/l3/${enc(name)}/start`);
+  try {
+    await api('POST', `/api/l3/${enc(name)}/start`);
+  } catch(e) { alert(e.message); return; }
   invalidateCache('/api/l3');
   loadL3List();
 }
 
 async function stopL3(name) {
-  await api('POST', `/api/l3/${enc(name)}/stop`);
+  try {
+    await api('POST', `/api/l3/${enc(name)}/stop`);
+  } catch(e) { alert(e.message); return; }
   invalidateCache('/api/l3');
   loadL3List();
 }
@@ -3250,7 +3256,9 @@ async function addL3Interface() {
 
 async function deleteL3Interface(hub, ip, mask) {
   if (!confirm(`Delete interface on hub "${hub}" (${ip})?`)) return;
-  await api('DELETE', `/api/l3/${enc(currentL3)}/interfaces/${enc(hub)}?ip=${enc(ip)}&mask=${enc(mask)}`);
+  try {
+    await api('DELETE', `/api/l3/${enc(currentL3)}/interfaces/${enc(hub)}?ip=${enc(ip)}&mask=${enc(mask)}`);
+  } catch(e) { alert(e.message); return; }
   invalidateCache(`/api/l3/${enc(currentL3)}/interfaces`, '/api/l3');
   loadL3Interfaces();
   loadL3List();
@@ -3297,7 +3305,9 @@ async function addL3Route() {
 
 async function deleteL3Route(network, mask, gateway, metric) {
   if (!confirm(`Delete route ${network}/${mask} via ${gateway}?`)) return;
-  await api('DELETE', `/api/l3/${enc(currentL3)}/routes?network=${enc(network)}&mask=${enc(mask)}&gateway=${enc(gateway)}&metric=${metric}`);
+  try {
+    await api('DELETE', `/api/l3/${enc(currentL3)}/routes?network=${enc(network)}&mask=${enc(mask)}&gateway=${enc(gateway)}&metric=${metric}`);
+  } catch(e) { alert(e.message); return; }
   invalidateCache(`/api/l3/${enc(currentL3)}/routes`, '/api/l3');
   loadL3Routes();
   loadL3List();
