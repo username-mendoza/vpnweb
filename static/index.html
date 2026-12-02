@@ -3523,6 +3523,8 @@ async function createBridge() {
     closeModal('modal-bridge');
     invalidateCache('/api/server/bridges');
     loadBridges();
+    // SoftEther needs a moment to open the device; a new bridge reads Inactive at first
+    setTimeout(() => { invalidateCache('/api/server/bridges'); loadBridges(); }, 4000);
   } catch(e) { document.getElementById('bridge-err').textContent = e.message; }
 }
 

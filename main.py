@@ -431,6 +431,13 @@ def _b(v) -> bool:
     return s in ("yes", "true", "online", "enabled", "1", "listening", "running") or s.startswith("enable")
 
 
+def _bridge_state(status) -> dict:
+    """vpncmd BridgeList Status -> RPC flags (Command.c PsBridgeList):
+    Offline = hub offline; Error = hub online but bridge not active; Operating = both."""
+    s = str(status).strip().lower()
+    return {"Online_bool": s in ("operating", "error"), "Active_bool": s == "operating"}
+
+
 def _pem_to_der(pem: str) -> bytes:
     lines = pem.strip().splitlines()
     b64 = ''.join(l for l in lines if not l.startswith('---'))
@@ -674,7 +681,7 @@ async def _bulk_server_vpncmd(host: str, port: int, password: str) -> dict:
             "HubNameLB_str": r.get("Virtual Hub Name", ""),
             "DeviceName_str": r.get("Network Adapter or Tap Device Name", ""),
             "TapMode_bool": False,
-            "Online_bool": _b(r.get("Status", "")),
+            **_bridge_state(r.get("Status", "")),
         })
 
     # Build ethernet
@@ -1208,7 +1215,7 @@ async def _vpncmd_rpc(method: str, params: dict, host: str, port: int, password:
                     "HubNameLB_str":   r.get("Virtual Hub Name", ""),
                     "DeviceName_str":  r.get("Network Adapter or Tap Device Name", r.get("Network Adapter Name", "")),
                     "TapMode_bool":    False,
-                    "Online_bool":     _b(r.get("Status", "")),
+                    **_bridge_state(r.get("Status", "")),
                 })
             return {"LocalBridgeList": bridges}
         except Exception:

@@ -1,0 +1,14 @@
+v1.3.23 (2026-12-02)
+--------------------
+Fix: local bridges shown as Inactive/Offline while actually Operating.
+
+- vpncmd fallback (VPN Azure relays, or when direct RPC is unreachable):
+  BridgeList "Status" was fed through _b(), which doesn't know "Operating",
+  and Active_bool was never set -> every bridge rendered Inactive + Offline.
+  New _bridge_state() maps it like SoftEther's PsBridgeList (Command.c):
+  Operating = online + active, Error = online but not active,
+  Offline = hub offline. Used by both the bulk server load and
+  EnumLocalBridge fallback.
+- Local Bridges tab: re-reads the list 4 s after adding a bridge.
+  SoftEther opens the device asynchronously, so the immediate reload
+  showed a brand-new bridge as Inactive until a manual refresh.
